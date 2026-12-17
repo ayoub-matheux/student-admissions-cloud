@@ -19,6 +19,10 @@ crash.*.log
 Thumbs.db
 *.tfplan
 
-# Node.js
+# Ajouts Arafat & Aymen
+tfplan
+**/tfplan
 node_modules/
 data.sql
+
+

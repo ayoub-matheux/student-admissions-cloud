@@ -1,0 +1,132 @@
+# Phase 5 - Pipeline CI/CD de l'application (universite-app)
+# 4 etapes : 1) build/tests  2) build & push image Docker vers ECR  3) deploiement  4) test de charge
+#
+# A configurer dans GitHub > Settings > Secrets and variables > Actions (fait par Ayoub) :
+#   Secrets   : AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN
+#               (Learner Lab = identifiants temporaires : a remettre a jour a chaque nouvelle session du lab)
+#   Variables : ECR_REPOSITORY (ex: universite-app), ALB_DNS (DNS de l'ALB),
+#               DEPLOY_TARGET = ecs | asg
+#               si ecs : ECS_CLUSTER, ECS_SERVICE      si asg : ASG_NAME
+name: ci-cd
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  AWS_REGION: us-east-1
+  APP_DIR: app   # dossier du code Node.js + Dockerfile (a adapter avec Aymen)
+
+jobs:
+  build:
+    name: 1. Build & tests
+    runs-on: ubuntu-latest
+    outputs:
+      has_app: ${{ steps.check.outputs.has_app }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Le code de l'app est-il present ?
+        id: check
+        run: |
+          if [ -f "$APP_DIR/package.json" ]; then
+            echo "has_app=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_app=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Pas de $APP_DIR/package.json : le pipeline s'arrete proprement (app pas encore ajoutee par Aymen)."
+          fi
+      - uses: actions/setup-node@v4
+        if: steps.check.outputs.has_app == 'true'
+        with:
+          node-version: 20
+      - name: Installer les dependances
+        if: steps.check.outputs.has_app == 'true'
+        working-directory: ${{ env.APP_DIR }}
+        run: npm ci || npm install
+      - name: Tests (ne bloque pas si aucun test n'est defini)
+        if: steps.check.outputs.has_app == 'true'
+        working-directory: ${{ env.APP_DIR }}
+        run: npm test --if-present
+
+  docker:
+    name: 2. Build & push ECR
+    needs: build
+    if: needs.build.outputs.has_app == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Identifiants AWS (Learner Lab)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Login ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Build, tag et push
+        id: push
+        working-directory: ${{ env.APP_DIR }}
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          REPO: ${{ vars.ECR_REPOSITORY }}
+        run: |
+          docker build -t $REGISTRY/$REPO:${{ github.sha }} -t $REGISTRY/$REPO:latest .
+          docker push $REGISTRY/$REPO:${{ github.sha }}
+          docker push $REGISTRY/$REPO:latest
+          echo "image=$REGISTRY/$REPO:${{ github.sha }}" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    name: 3. Deploiement
+    needs: docker
+    runs-on: ubuntu-latest
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Deployer sur ECS (la task definition utilise l'image :latest)
+        if: vars.DEPLOY_TARGET == 'ecs'
+        run: |
+          aws ecs update-service --cluster "${{ vars.ECS_CLUSTER }}" \
+            --service "${{ vars.ECS_SERVICE }}" --force-new-deployment
+          aws ecs wait services-stable --cluster "${{ vars.ECS_CLUSTER }}" \
+            --services "${{ vars.ECS_SERVICE }}"
+      - name: Deployer sur l'ASG (instance refresh, le user_data tire l'image :latest)
+        if: vars.DEPLOY_TARGET == 'asg'
+        run: |
+          aws autoscaling start-instance-refresh \
+            --auto-scaling-group-name "${{ vars.ASG_NAME }}" \
+            --preferences '{"MinHealthyPercentage":50}'
+      - name: Attendre que le site reponde via l'ALB
+        run: |
+          for i in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' "http://${{ vars.ALB_DNS }}/" || true)
+            echo "tentative $i : HTTP $code"
+            [ "$code" = "200" ] && exit 0
+            sleep 10
+          done
+          echo "Le site ne repond pas" && exit 1
+
+  loadtest:
+    name: 4. Test de charge
+    needs: deploy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: loadtest (alexfernandez/loadtest) sur l'ALB
+        run: |
+          npm install -g loadtest
+          # Test court pour la CI (60 s). Le gros test de montee en charge = Script-2 en Phase 3.
+          loadtest -c 50 --rps 200 -k -t 60 "http://${{ vars.ALB_DNS }}/" | tee loadtest.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: resultat-loadtest
+          path: loadtest.txt
