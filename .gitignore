@@ -18,3 +18,11 @@ crash.*.log
 .DS_Store
 Thumbs.db
 *.tfplan
+
+# Ajouts Arafat & Aymen
+tfplan
+**/tfplan
+node_modules/
+data.sql
+
+
