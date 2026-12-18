@@ -133,14 +133,14 @@ resource "aws_security_group" "alb_sg" {
   }
 }
 
-# Security Group 2 : Serveurs Web EC2 (HTTP uniquement depuis l'ALB + SSH)
+# Security Group 2 : Serveurs Web EC2 (HTTP uniquement depuis ALB + SSH)
 resource "aws_security_group" "app_sg" {
   name        = "${var.project_name}-app-sg"
-  description = "Autorise HTTP depuis l'ALB et SSH d'administration"
+  description = "Autorise HTTP depuis ALB et SSH administration"
   vpc_id      = aws_vpc.main.id
 
   ingress {
-    description     = "HTTP depuis l'ALB uniquement"
+    description     = "HTTP depuis ALB uniquement"
     from_port       = 80
     to_port         = 80
     protocol        = "tcp"
